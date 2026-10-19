@@ -1,0 +1,114 @@
+#####subset TEs by opsin clade based on align files
+#!/bin/bash
+#SBATCH --job-name=opsin_clade_subset
+#SBATCH --mail-user=aymays@ucsc.edu
+#SBATCH --mail-type=ALL
+#SBATCH --partition=lab-amaciasmunoz
+#SBATCH --qos=pi-amaciasmunoz
+#SBATCH --account=pi-amaciasmunoz
+#SBATCH --time=12:00:00
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=5G
+#SBATCH --output=opsin_clade_subset_%j.out
+
+##############################################################################
+# Inputs:
+#   RepeatMasker .align files
+#   ${PREFIX}_opsin_windows_named.bed   (from TE_kimura_opsin_by_clade.sh)
+#   opsin_clades.tsv
+#
+# Outputs (per species x clade, e.g. AEP_CIV):
+#   AEP_CIV_windows.bed            merged windows for that clade
+#   AEP_CIV.align                  .align blocks overlapping those windows
+#   opsin_clade_window_sizes.tsv   species, clade, total window bp
+##############################################################################
+
+set -euo pipefail
+export LC_ALL='C'
+
+module load miniconda3
+conda activate 3.7DeepTE_env #need bedtools
+
+PREFIXES=(105 Viri AEP)
+CLADES=(CI CII CIII CIV)
+
+declare -A ALIGN_FILE=([105]="GCF_022113875.1_Hydra_105_v3_genomic.fna.align"
+  [Viri]="GCF_964215635.1_jhHydViri1.1_genomic.fna.align"
+  [AEP]="HVAEP.genome.fa.align")
+
+SIZES="opsin_clade_window_sizes.tsv"
+> "$SIZES"
+
+for PREFIX in "${PREFIXES[@]}"; do
+  for CLADE in "${CLADES[@]}"; do
+
+    NAME="${PREFIX}_${CLADE}"
+    WIN="${NAME}_windows.bed"
+
+    # This clade's opsin windows, merged
+    awk -F'\t' -v sp="$PREFIX" -v cl="$CLADE" \
+      'NR==FNR { if ($1==sp && $3==cl) keep[$2]=1; next } ($4 in keep)' \
+      opsin_clades.tsv "${PREFIX}_opsin_windows_named.bed" \
+      | cut -f1-3 | sort -k1,1 -k2,2n | bedtools merge -i - > "$WIN"
+
+    [[ -s "$WIN" ]] || continue   # clade absent in this species
+
+    # .align blocks whose query interval overlaps a window.
+    # A block starts at a header line (score, %div, ..., chrom, start, end)
+    # and runs until the next header line.
+    awk 'NR==FNR { c[NR]=$1; s[NR]=$2; e[NR]=$3; n=NR; next }
+         ($1 ~ /^[0-9]+$/ && $2 ~ /^[0-9.]+$/ && $6 ~ /^[0-9]+$/) {
+           keep = 0
+           for (i = 1; i <= n; i++)
+             if ($5 == c[i] && $6 - 1 < e[i] && $7 > s[i]) { keep = 1; break }
+         }
+         keep' "$WIN" "${ALIGN_FILE[$PREFIX]}" > "${NAME}.align"
+
+    # Total window bp (used instead of genome size in kimP)
+    echo -e "${PREFIX}\t${CLADE}\t$(awk '{s += $3 - $2} END {print s}' "$WIN")" >> "$SIZES"
+
+  done
+done
+
+
+#!/bin/bash
+#SBATCH --job-name=opsin_clade_calcdiv
+#SBATCH --mail-user=aymays@ucsc.edu
+#SBATCH --mail-type=ALL
+#SBATCH --partition=lab-amaciasmunoz
+#SBATCH --qos=pi-amaciasmunoz
+#SBATCH --account=pi-amaciasmunoz
+#SBATCH --time=1-00:00:00
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=5G
+#SBATCH --output=opsin_clade_calcdiv_%j.out
+
+##############################################################################
+# STEP 2: calcDivergence + coverage table for each species x clade subset
+#
+# Inputs (from step 1):
+#   opsin_clade_window_sizes.tsv   lists which species x clade subsets exist
+#   <species>_<clade>.align
+#
+# Outputs (per species x clade, e.g. AEP_CIV):
+#   AEP_CIV.divsum
+#   kimura_AEP_CIV.txt             coverage table, input to kimP in step 3
+##############################################################################
+
+set -euo pipefail
+export LC_ALL='C'
+
+module load repeatmodeler
+
+while IFS=$'\t' read -r PREFIX CLADE SIZE; do
+
+  NAME="${PREFIX}_${CLADE}"
+
+  perl calcDivergenceFromAlignment_custom.pl -s "${NAME}.divsum" "${NAME}.align"
+
+  csplit -f "${NAME}_div" "${NAME}.divsum" '/Coverage for each repeat/' '{0}' \
+    && sed '1d' "${NAME}_div01" > "kimura_${NAME}.txt" && rm "${NAME}"_div0*
+
+done < opsin_clade_window_sizes.tsv
