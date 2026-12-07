@@ -1,0 +1,116 @@
+#!/bin/bash
+
+#SBATCH --job-name=TE_age_genic_background
+#SBATCH --mail-user=aymays@ucsc.edu
+#SBATCH --mail-type=ALL
+#SBATCH --partition=lab-amaciasmunoz
+#SBATCH --time=01:00:00
+#SBATCH --ntasks=1
+#SBATCH --cpus-per-task=2
+#SBATCH --mem=5G
+#SBATCH --qos=pi-amaciasmunoz
+#SBATCH --account=pi-amaciasmunoz
+#SBATCH --output=TE_age_background.out
+
+set -euo pipefail
+
+module load miniconda3
+conda activate 3.7DeepTE_env
+
+##############################################################################
+# Helper: remove opsins from a protein-coding gene bed and report how many
+# genes were removed. The number removed should equal the number of opsins;
+# 0 removed means column 4 of the opsin bed doesn't match the GFF IDs.
+##############################################################################
+remove_opsins () {
+  local NAME=$1 OPSIN_BED=$2 GENES=$3 OUT=$4
+  cut -f4 "$OPSIN_BED" > "${NAME}_opsin_LOCs_derived.txt"
+  grep -vFf "${NAME}_opsin_LOCs_derived.txt" "$GENES" > "$OUT" || true
+
+  local n_genes n_kept n_opsins
+  n_genes=$(wc -l < "$GENES")
+  n_kept=$(wc -l < "$OUT")
+  n_opsins=$(wc -l < "$OPSIN_BED")
+  echo "$NAME: $n_genes coding genes, $n_opsins opsins in bed, $((n_genes - n_kept)) removed, $n_kept background genes"
+  if [ "$((n_genes - n_kept))" -eq 0 ]; then
+    echo "  WARNING: no opsins removed for $NAME — check opsin bed column 4 vs GFF IDs"
+  fi
+}
+
+##############################################################################
+# 105 — RefSeq GFF with gene_biotype tag; original (unfixed) GFF matches opsin bed
+##############################################################################
+echo "=== 105 ==="
+awk -F'\t' 'BEGIN{OFS="\t"} $3=="gene" && $9 ~ /gene_biotype=protein_coding(;|$)/ \
+  {print $1, $4-1, $5, $9, ".", $7}' \
+  GCF_022113875.1_Hydra_105_v3_genomic.gff \
+  | sort -k1,1 -k2,2n > 105_protein_coding_genes.sorted.bed
+
+remove_opsins 105 105_opsins.sorted.bed \
+  105_protein_coding_genes.sorted.bed 105_protein_coding_genes_no_opsins.sorted.bed
+
+##############################################################################
+# Viri — RefSeq GFF with gene_biotype tag
+##############################################################################
+echo "=== Viri ==="
+awk -F'\t' 'BEGIN{OFS="\t"} $3=="gene" && $9 ~ /gene_biotype=protein_coding(;|$)/ \
+  {print $1, $4-1, $5, $9, ".", $7}' \
+  GCF_964215635.1_jhHydViri1.1_genomic.gff \
+  | sort -k1,1 -k2,2n > Viri_protein_coding_genes.sorted.bed
+
+remove_opsins Viri Hviri_opsin.sorted.bed \
+  Viri_protein_coding_genes.sorted.bed Viri_protein_coding_genes_no_opsins.sorted.bed
+
+##############################################################################
+# AEP and Oli — custom gene models, no gene_biotype tag.
+# Protein-coding = gene with at least one CDS-bearing mRNA (two-pass awk;
+# the GFF is passed twice: pass 1 finds coding genes, pass 2 prints them).
+##############################################################################
+build_cds_genes () {
+  local GFF=$1 OUT=$2
+  awk -F'\t' 'BEGIN{OFS="\t"}
+    FNR==NR {
+      if ($3=="mRNA") {
+        match($9, /ID=([^;]+)/, m); match($9, /Parent=([^;]+)/, p)
+        mrna2gene[m[1]] = p[1]
+      }
+      if ($3=="CDS") {
+        match($9, /Parent=([^;]+)/, p)
+        if (p[1] in mrna2gene) coding[mrna2gene[p[1]]] = 1
+      }
+      next
+    }
+    $3=="gene" {
+      match($9, /ID=([^;]+)/, g)
+      if (g[1] in coding) print $1, $4-1, $5, $9, ".", $7
+    }' "$GFF" "$GFF" | sort -k1,1 -k2,2n > "$OUT"
+}
+
+# Stop if a bed's chromosome names aren't in the genome .fai
+# (catches ragtag-vs-native coordinate mix-ups).
+check_chroms () {
+  local BED=$1 FAI=$2
+  local missing
+  missing=$(cut -f1 "$BED" | sort -u | grep -vxFf <(cut -f1 "$FAI") | head -3 || true)
+  if [ -n "$missing" ]; then
+    echo "ERROR: $BED has chromosomes not in $FAI, e.g.:"
+    echo "$missing"
+    exit 1
+  fi
+}
+
+echo "=== AEP ==="
+check_chroms HVAEP_opsins.sorted.bed HVAEP.genome.fa.fai
+build_cds_genes HVAEP.GeneModels.gff3 AEP_protein_coding_genes.sorted.bed
+remove_opsins AEP HVAEP_opsins.sorted.bed \
+  AEP_protein_coding_genes.sorted.bed AEP_protein_coding_genes_no_opsins.sorted.bed
+
+echo "=== Oli (native HOLI.genome.fa coordinates) ==="
+check_chroms HOLI_opsins.sorted.bed HOLI.genome.fa.fai
+build_cds_genes HOLI.GeneModels.gff3 Oli_protein_coding_genes.sorted.bed
+check_chroms Oli_protein_coding_genes.sorted.bed HOLI.genome.fa.fai
+remove_opsins Oli HOLI_opsins.sorted.bed \
+  Oli_protein_coding_genes.sorted.bed Oli_protein_coding_genes_no_opsins.sorted.bed
+
+echo ""
+echo "All genic background beds ready. Next: run 3TE_age_table.job"
